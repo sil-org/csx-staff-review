@@ -14,31 +14,18 @@ Replace `YOUR_APP_NAME` below with your project's name (e.g. `license-manager`) 
   - SQL Editor > New query, paste the contents of `supabase/schema.sql`, run it
   - Add your app-specific tables in a new file/query — reference `profiles(id)` as the identity source of truth, not `auth.users`
 
-## 2. Set up Google OAuth, restricted to SIL staff
+## 2. Sign in through the shared SIL SSO hub, restricted to SIL staff
 
-This is the one step where you make a real decision: how strictly should this be limited to sil.org accounts?
+This app signs in only through the shared GTIS Supabase project's existing SAML SSO provider (the same one
+License Manager uses) — there's no Google OAuth option. The IdP registration itself is shared infrastructure
+and isn't created per-app:
 
-**Option A — enforce at the Google Cloud OAuth consent screen** (recommended if everyone has a Workspace account)
-
-- console.cloud.google.com → new project `YOUR_APP_NAME`
-- APIs & Services > OAuth consent screen
-  - User type: **Internal** (only available if this Google Cloud project lives inside the sil.org Workspace org — this makes Google itself reject any non-sil.org sign-in, no app code needed)
-- APIs & Services > Credentials > Create Credentials > OAuth client ID
-  - Application type: Web application
-  - Authorised JavaScript origins: `https://YOUR_DOMAIN`
-  - Authorised redirect URIs: `https://your-project-id.supabase.co/auth/v1/callback`
-  - Copy Client ID and Client Secret
-
-**Option B — External consent screen + enforce in the database**
-
-If Internal isn't available to you, use External, then uncomment the domain check inside the `resolve_profile()` function in `supabase/schema.sql` (rejects any non-@sil.org email at profile-creation time). Treat this as required, not optional, if you go this route — a client-side check alone can be bypassed.
-
-In Supabase:
-
-- Authentication > Providers > Google → enable, paste Client ID/Secret
-- Authentication > URL Configuration:
-  - Site URL: `https://YOUR_DOMAIN`
-  - Redirect URLs: `https://YOUR_DOMAIN/auth/callback`, plus `http://localhost:5173/auth/callback` for local dev
+- Fetch the already-registered provider's UUID: `npx supabase sso list --project-ref <ref>` (shared GTIS project ref)
+- Set `VITE_SSO_PROVIDER_ID` to that UUID, both locally (`.env`) and in Amplify's environment variables
+- Staff eligibility is enforced server-side in `resolve_profile()` / `is_eligible_staff_email()`, which already
+  lives in the shared project — nothing to configure per-app here
+- Authentication > URL Configuration (shared project, only if this app's domain isn't already allow-listed):
+  - Redirect URLs: add `https://YOUR_DOMAIN/auth/callback`, plus `http://localhost:5173/auth/callback` for local dev
 
 ## 3. Create the Amplify Hosting app
 
@@ -50,6 +37,7 @@ Frontend hosting is AWS Amplify Hosting, connected directly to this GitHub repo 
 - App settings > **Environment variables** — add:
   - `VITE_SUPABASE_URL`
   - `VITE_SUPABASE_ANON_KEY`
+  - `VITE_SSO_PROVIDER_ID`
 - Save and deploy — Amplify runs the first build automatically
 
 **Custom domain**

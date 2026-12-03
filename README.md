@@ -30,7 +30,7 @@ Quarterly / annual reviews plus personal goals and monthly check-ins, in the sha
 
 ## Run it
 ```
-cp .env.example .env     # VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY (shared GTIS Supabase project)
+cp .env.example .env     # VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY, VITE_SSO_PROVIDER_ID (shared GTIS Supabase project)
 npm install
 npm run dev
 npm run build            # the only automated frontend check

@@ -48,11 +48,10 @@ variable "supabase_anon_key" {
 variable "sso_provider_id" {
   description = <<-EOT
     VITE_SSO_PROVIDER_ID -- the UUID of the SAML IdP already registered in the
-    shared GTIS Supabase project (Authentication > SSO), if the shared project
-    signs in through the SIL IdP like License Manager's .env does. Fetch it
-    with `npx supabase sso list --project-ref <ref>`. Leave as an empty string
-    if the app signs in with Google OAuth instead.
+    shared GTIS Supabase project (Authentication > SSO), same one License
+    Manager's .env uses. Fetch it with
+    `npx supabase sso list --project-ref <ref>`. Required -- this app signs in
+    through SSO only, no Google OAuth fallback.
   EOT
   type        = string
-  default     = ""
 }
