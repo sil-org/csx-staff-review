@@ -1,10 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import Page, { Todo } from '../components/Page'
 import { useRev } from '../context/RevContext'
-import { cyclePreview, openCycle, cycleHistory, listRequiredReviews, setRequiredReview, getSettings, updateSettings } from '../lib/rev'
+import {
+  cyclePreview, openCycle, cycleHistory, listRequiredReviews, setRequiredReview, getSettings, updateSettings,
+  listDepartments, launchPreview, launchCycle, departmentReport,
+} from '../lib/rev'
 import { fiscalYearOf, fiscalQuarterOf } from '../lib/fiscal'
 
 const REVIEW_KEYS = [['q1', 'Q1'], ['q2', 'Q2'], ['q3', 'Q3'], ['q4', 'Q4'], ['annual', 'Annual']]
+const WHOLE_ORG = ''
 
 // Two fiscal years' worth of cycles to pick from when opening one.
 function cycleOptions(fy) {
@@ -31,14 +35,274 @@ export default function LaunchReviews() {
   }
 
   return (
-    <Page title="Launch reviews" subtitle="Send a review to everyone in a department you lead, including the departments below it.">
-      <Todo>
-        Pick a department and a review, edit the email (rich text), send. See design/Launch-Reviews.dc.html. RPCs:
-        rev_launch_preview, rev_launch_cycle, rev_department_report, rev_department_status.
-      </Todo>
+    <Page title="Launch reviews" subtitle="Send a review to everyone in a department you lead, including the departments below it. Once a review has been launched for someone, nobody can launch it for them again.">
+      <LaunchFlow rev={rev} />
 
       {rev.admin && <AdminCycleTools />}
     </Page>
+  )
+}
+
+// Builds "Grandparent / Parent / Name" labels from the flat department list, so two
+// same-named departments under different parents (allowed -- the uniqueness constraint
+// is per-parent only) are still told apart in the picker.
+function deptPath(depts, id) {
+  const byId = Object.fromEntries(depts.map(d => [d.id, d]))
+  const parts = []
+  let cur = byId[id]
+  while (cur) { parts.unshift(cur.name); cur = cur.parent_id ? byId[cur.parent_id] : null }
+  return parts.join(' / ')
+}
+
+function LaunchFlow({ rev }) {
+  const [depts, setDepts] = useState(null)
+  const [deptsError, setDeptsError] = useState('')
+  const [deptId, setDeptId] = useState(null)
+  const cycleOpts = cycleOptions(fiscalYearOf())
+  const [cycleKey, setCycleKey] = useState(() => `quarterly:${fiscalYearOf()}:${fiscalQuarterOf()}`)
+  const opt = cycleOpts.find(o => o.key === cycleKey) || cycleOpts[0]
+
+  const [preview, setPreview] = useState(null)
+  const [previewError, setPreviewError] = useState('')
+  const [settings, setSettings] = useState(null)
+  const [subject, setSubject] = useState('')
+  const seededBody = useRef(false)
+  const bodyRef = useRef(null)
+  const [urlInput, setUrlInput] = useState('https://')
+  const [sending, setSending] = useState(false)
+  const [sendError, setSendError] = useState('')
+  const [sendMessage, setSendMessage] = useState('')
+  const [report, setReport] = useState(null)
+  const [reportError, setReportError] = useState('')
+
+  useEffect(() => {
+    listDepartments()
+      .then(rows => {
+        setDepts(rows)
+        if (rev.admin) {
+          setDeptId(WHOLE_ORG)
+        } else {
+          const headedIds = rows.filter(d => rev.headed.some(h => h.id === d.id))
+          setDeptId(headedIds[0]?.id ?? WHOLE_ORG)
+        }
+      })
+      .catch(e => setDeptsError(e.message))
+  }, [rev.admin, rev.headed])
+
+  useEffect(() => {
+    getSettings().then(s => {
+      setSettings(s)
+      if (!seededBody.current) {
+        seededBody.current = true
+        setSubject(s.launch_subject)
+        if (bodyRef.current) bodyRef.current.innerHTML = s.launch_body_html
+      }
+    }).catch(() => {})
+  }, [])
+
+  function loadPreview() {
+    setPreview(null)
+    setPreviewError('')
+    launchPreview(deptId || null, opt.kind, opt.year, opt.quarter)
+      .then(rows => setPreview(rows[0] || null))
+      .catch(e => setPreviewError(e.message))
+  }
+
+  function loadReport() {
+    setReport(null)
+    setReportError('')
+    departmentReport(deptId || null, opt.kind, opt.year, opt.quarter)
+      .then(setReport)
+      .catch(e => setReportError(e.message))
+  }
+
+  useEffect(() => {
+    if (deptId === null) return
+    setSendMessage('')
+    setSendError('')
+    loadPreview()
+    loadReport()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deptId, cycleKey])
+
+  async function handleSend() {
+    setSending(true)
+    setSendError('')
+    try {
+      const count = await launchCycle(deptId || null, opt.kind, opt.year, opt.quarter, subject, bodyRef.current?.innerHTML || '')
+      setSendMessage(`Sent to ${count} ${count === 1 ? 'person' : 'people'}.`)
+      loadPreview()
+      loadReport()
+    } catch (e) {
+      setSendError(e.message)
+    } finally {
+      setSending(false)
+    }
+  }
+
+  function exec(cmd, value) {
+    return e => { e.preventDefault(); bodyRef.current?.focus(); document.execCommand(cmd, false, value) }
+  }
+
+  if (deptsError) return <p role="alert" className="text-red-700 mb-4">{deptsError}</p>
+  if (depts === null || deptId === null) return <p className="text-gray-500 mb-4">Loading…</p>
+
+  const deptOptions = rev.admin
+    ? [{ id: WHOLE_ORG, label: 'Whole organization' }, ...depts.map(d => ({ id: d.id, label: deptPath(depts, d.id) })).sort((a, b) => a.label.localeCompare(b.label))]
+    : rev.headed.map(d => ({ id: d.id, label: deptPath(depts, d.id) })).sort((a, b) => a.label.localeCompare(b.label))
+
+  let statusTone = 'info'
+  let statusText = ''
+  if (preview) {
+    const prior = preview.prior_launches || []
+    if (preview.eligible === 0 && preview.already_open > 0) {
+      statusTone = 'done'
+      const first = prior[0]
+      statusText = first
+        ? `${first.launched_by} already launched this review for ${first.department} on ${new Date(first.launched_at).toLocaleDateString()}. Everyone here who needs one has it.`
+        : 'Everyone here who needs this review already has it.'
+    } else if (prior.length > 0) {
+      statusTone = 'warn'
+      const first = prior[0]
+      statusText = `${preview.eligible} people still need this review. ${first.launched_by} already launched it for ${first.department} -- those people can't be launched again.`
+    } else if (preview.eligible === 0) {
+      statusTone = 'done'
+      statusText = 'Nobody here needs this review right now.'
+    } else {
+      statusTone = 'info'
+      statusText = `${preview.eligible} ${preview.eligible === 1 ? 'person' : 'people'} will get this review. Sending creates their reviews and emails them.`
+    }
+    if (preview.not_required > 0) {
+      statusText += ` ${preview.not_required} ${preview.not_required === 1 ? 'person is' : 'people are'} not required to have one, based on their hours.`
+    }
+  }
+  const toneClasses = {
+    info: 'bg-blue-50 border-blue-700 text-blue-900',
+    warn: 'bg-amber-50 border-amber-500 text-amber-900',
+    done: 'bg-gray-100 border-gray-400 text-gray-700',
+  }
+
+  return (
+    <>
+      <section aria-label="Choose" className="bg-white border border-gray-200 rounded-xl p-5 flex flex-wrap gap-4 mb-4">
+        <label className="flex-1 min-w-[220px] flex flex-col gap-1 text-sm font-semibold">
+          Department
+          <select value={deptId} onChange={e => setDeptId(e.target.value)}
+            className="border border-gray-400 rounded-lg px-3 min-h-[44px] bg-white font-normal">
+            {deptOptions.map(o => <option key={o.id} value={o.id}>{o.label}</option>)}
+          </select>
+        </label>
+        <label className="flex-1 min-w-[180px] flex flex-col gap-1 text-sm font-semibold">
+          Review
+          <select value={cycleKey} onChange={e => setCycleKey(e.target.value)}
+            className="border border-gray-400 rounded-lg px-3 min-h-[44px] bg-white font-normal">
+            {cycleOpts.map(o => <option key={o.key} value={o.key}>{o.label}</option>)}
+          </select>
+        </label>
+      </section>
+
+      {previewError && <p role="alert" className="text-red-700 mb-4">{previewError}</p>}
+      {!previewError && preview && (
+        <section aria-label="Status" className={`border rounded-xl p-4 mb-4 ${toneClasses[statusTone]}`}>
+          <p className="m-0 text-[15px] font-semibold">{statusText}</p>
+        </section>
+      )}
+
+      {sendMessage && <p role="status" className="bg-green-50 border border-green-700 text-green-900 rounded-xl p-4 mb-4">{sendMessage}</p>}
+
+      {preview && preview.eligible > 0 && (
+        <section aria-label="Email" className="bg-white border border-gray-200 rounded-xl p-5 flex flex-col gap-3 mb-4">
+          <div>
+            <div className="font-semibold text-lg">Email to send</div>
+            <p className="text-sm text-gray-600 m-0">
+              Default text comes from Settings. {'{{name}}'}, {'{{review}}'}, {'{{link}}'} and {'{{department}}'} are filled in for each person.
+            </p>
+          </div>
+          <label className="flex flex-col gap-1 text-sm font-semibold">
+            Subject
+            <input type="text" value={subject} onChange={e => setSubject(e.target.value)}
+              className="border border-gray-400 rounded-lg px-3 min-h-[44px] font-normal" />
+          </label>
+          <div className="flex flex-col gap-1">
+            <span className="text-sm font-semibold">Message</span>
+            <div role="toolbar" aria-label="Formatting" className="flex flex-wrap gap-1.5 items-center">
+              <button type="button" aria-label="Bold" onMouseDown={exec('bold')}
+                className="bg-white border border-gray-400 rounded-lg min-w-[44px] min-h-[44px] font-bold">B</button>
+              <button type="button" aria-label="Italic" onMouseDown={exec('italic')}
+                className="bg-white border border-gray-400 rounded-lg min-w-[44px] min-h-[44px] italic">I</button>
+              <button type="button" aria-label="Bulleted list" onMouseDown={exec('insertUnorderedList')}
+                className="bg-white border border-gray-400 rounded-lg min-w-[44px] min-h-[44px] text-sm">&bull; List</button>
+              <input type="url" aria-label="Link address" placeholder="https://…" value={urlInput}
+                onChange={e => setUrlInput(e.target.value)}
+                className="border border-gray-400 rounded-lg px-3 min-h-[44px] text-sm flex-1 min-w-[160px]" />
+              <button type="button" onMouseDown={exec('createLink', urlInput)}
+                className="bg-white text-brand border border-brand rounded-lg px-3.5 min-h-[44px] text-sm font-semibold">
+                Link selected text
+              </button>
+            </div>
+            <div ref={bodyRef} contentEditable role="textbox" aria-label="Message" aria-multiline="true"
+              className="border border-gray-400 rounded-lg p-4 text-[15px] leading-relaxed min-h-[200px] bg-white [&_a]:text-brand [&_a]:underline [&_ol]:list-decimal [&_ol]:pl-6 [&_ul]:list-disc [&_ul]:pl-6" />
+          </div>
+          <div className="flex flex-wrap gap-3 items-center">
+            <button type="button" disabled={sending} onClick={handleSend}
+              className="bg-brand text-white rounded-lg px-4 min-h-[44px] text-sm font-semibold disabled:opacity-60">
+              {sending ? 'Sending…' : `Send to ${preview.eligible} ${preview.eligible === 1 ? 'person' : 'people'}`}
+            </button>
+            <span className="text-xs text-gray-600">Each person gets their own copy.</span>
+          </div>
+          {sendError && <p role="alert" className="text-red-700 text-sm">{sendError}</p>}
+        </section>
+      )}
+
+      <section aria-label="Roll-up" className="bg-white border border-gray-200 rounded-xl p-5 mb-4">
+        <div className="font-semibold text-lg">Department roll-up</div>
+        <p className="text-sm text-gray-600 mb-3">
+          Each row includes everyone beneath it. You see who has and hasn&rsquo;t submitted. You can read completed
+          reviews only for the people directly in your own department, and you can&rsquo;t edit them.
+        </p>
+        {reportError && <p role="alert" className="text-red-700">{reportError}</p>}
+        {!reportError && report === null && <p className="text-gray-500">Loading…</p>}
+        {!reportError && report && report.length === 0 && <Todo>No departments to report on.</Todo>}
+        {!reportError && report && report.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[640px] border-collapse text-sm">
+              <thead>
+                <tr className="text-left bg-gray-50">
+                  <th scope="col" className="px-2 py-2 text-xs text-gray-600 font-semibold border-b border-gray-200">Department</th>
+                  <th scope="col" className="px-2 py-2 text-xs text-gray-600 font-semibold border-b border-gray-200">Head</th>
+                  <th scope="col" className="px-2 py-2 text-xs text-gray-600 font-semibold border-b border-gray-200 text-right">People</th>
+                  <th scope="col" className="px-2 py-2 text-xs text-gray-600 font-semibold border-b border-gray-200 text-right">Not started</th>
+                  <th scope="col" className="px-2 py-2 text-xs text-gray-600 font-semibold border-b border-gray-200 text-right">Draft</th>
+                  <th scope="col" className="px-2 py-2 text-xs text-gray-600 font-semibold border-b border-gray-200 text-right">With manager</th>
+                  <th scope="col" className="px-2 py-2 text-xs text-gray-600 font-semibold border-b border-gray-200 text-right">Sign-off</th>
+                  <th scope="col" className="px-2 py-2 text-xs text-gray-600 font-semibold border-b border-gray-200 text-right">Signed</th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.map(r => {
+                  const notStarted = r.people - r.drafts - r.with_manager - r.awaiting_employee - r.locked
+                  return (
+                    <tr key={r.department_id}>
+                      <th scope="row" style={{ paddingLeft: 8 + r.depth * 20 }}
+                        className="py-2 pr-2 text-left border-b border-gray-100" title={r.name}>
+                        <span className={r.depth === 0 ? 'font-semibold' : ''}>{r.name}</span>
+                      </th>
+                      <td className="px-2 py-2 border-b border-gray-100 text-gray-600">{r.head_email || '—'}</td>
+                      <td className="px-2 py-2 border-b border-gray-100 text-right">{r.people}</td>
+                      <td className="px-2 py-2 border-b border-gray-100 text-right">{notStarted}</td>
+                      <td className="px-2 py-2 border-b border-gray-100 text-right">{r.drafts}</td>
+                      <td className="px-2 py-2 border-b border-gray-100 text-right">{r.with_manager}</td>
+                      <td className="px-2 py-2 border-b border-gray-100 text-right">{r.awaiting_employee}</td>
+                      <td className="px-2 py-2 border-b border-gray-100 text-right">{r.locked}</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </>
   )
 }
 
