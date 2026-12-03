@@ -10,7 +10,7 @@ export function getLinks({ admin, superAdmin, headed }) {
 
   const adminLinks = []
   if (admin || (headed && headed.length > 0)) adminLinks.push({ to: '/launch', label: 'Launch reviews', icon: Send })
-  if (admin) adminLinks.push({ to: '/admin/questions', label: 'Questions & cycles', icon: ListChecks })
+  if (admin) adminLinks.push({ to: '/admin/questions', label: 'Questions', icon: ListChecks })
   if (admin) adminLinks.push({ to: '/admin/participants', label: 'Participants', icon: UserCog })
   if (superAdmin) adminLinks.push({ to: '/admin/departments', label: 'Departments', icon: Network })
   if (adminLinks.length > 0) links.push({ label: 'Admin', icon: Settings, children: adminLinks })
