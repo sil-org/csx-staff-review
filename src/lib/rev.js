@@ -95,6 +95,20 @@ export async function listAnswers(reviewId) {
   return data
 }
 
+// Employee only, and only while the review is still their draft (rev_can_edit_answers) --
+// enforced by RLS, not re-checked here.
+export async function upsertAnswer(reviewId, questionKey, value) {
+  const { error } = await supabase.from('rev_answers')
+    .upsert({ review_id: reviewId, question_key: questionKey, value }, { onConflict: 'review_id,question_key' })
+  if (error) throw error
+}
+
+export async function getSignoff(reviewId) {
+  const { data, error } = await supabase.from('rev_signoffs').select('*').eq('review_id', reviewId).maybeSingle()
+  if (error) throw error
+  return data
+}
+
 export async function listComments(reviewId) {
   const { data, error } = await supabase.from('rev_comments').select('*').eq('review_id', reviewId)
   if (error) throw error
